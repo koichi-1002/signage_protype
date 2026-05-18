@@ -4,31 +4,32 @@ import { Bike, PersonStanding, AlertTriangle, MapPin, Navigation } from 'lucide-
 import ParkingMap from './ParkingMap';
 
 interface SignageDisplayProps {
-  userType: 'pedestrian' | 'cyclist' | 'none';
-  isFast: boolean;
-  demographics: any;
-  parkingData: any;
+  userType: 'pedestrian' | 'cyclist' | 'none'; // 現在検知しているユーザーの種別
+  isFast: boolean;                            // 走行スピードが速すぎるかどうか
+  demographics: any;                         // AIが判定した属性（年齢・性別）
+  parkingData: any;                          // 駐輪場の空き台数データ
 }
 
 export default function SignageDisplay({ userType, isFast, demographics, parkingData }: SignageDisplayProps) {
   
-  // Mock current location near Umeda
+  // サイネージの設置場所（梅田周辺）を仮定
   const currentLocation = { lat: 34.702485, lng: 135.495951 };
 
-  // Track the first time a cyclist is detected to show a splash alert
+  // 自転車を検知した瞬間に一度だけ出す「SPLASH（通知）」を管理
   const [showSplash, setShowSplash] = React.useState(false);
   const lastUserType = React.useRef(userType);
 
+  // ユーザーが歩行者から自転車に変わった時のイベント
   React.useEffect(() => {
     if (userType === 'cyclist' && lastUserType.current !== 'cyclist') {
       setShowSplash(true);
-      const timer = setTimeout(() => setShowSplash(false), 2000);
+      const timer = setTimeout(() => setShowSplash(false), 2000); // 2秒間表示
       return () => clearTimeout(timer);
     }
     lastUserType.current = userType;
   }, [userType]);
 
-  // Logic to find nearest parking (prioritize available, but show nearest if all full)
+  // 最も近く、かつ「空きがある」駐輪場を見つけるロジック
   const nearestParking = useMemo(() => {
     const all = Object.entries(parkingData)
       .filter(([_, data]: [string, any]) => data.lat && data.lng)
@@ -36,22 +37,23 @@ export default function SignageDisplay({ userType, isFast, demographics, parking
     
     if (all.length === 0) return null;
 
+    // 現在地からの距離（直線距離の二乗）を計算して追加
     const withDistance = all.map(p => ({
       ...p,
       distance: Math.sqrt(Math.pow(p.lat - currentLocation.lat, 2) + Math.pow(p.lng - currentLocation.lng, 2))
     }));
 
-    // Sort by distance
+    // 近い順に並び替え
     withDistance.sort((a, b) => a.distance - b.distance);
 
-    // Try to find nearest AVAILABLE first
+    // まずは「空きがある（count > 0）」一番近いところを探す
     const available = withDistance.find(p => p.count > 0);
     
-    // Fallback to absolute nearest if everything is full
+    // 全部満車なら、純粋に一番近いところを返す
     return available || withDistance[0];
   }, [parkingData]);
 
-  // Decide which ad to show for pedestrians based on demographics
+  // 歩行者向けの広告を、閲覧者の属性に合わせて決定するロジック
   const getAd = () => {
     if (!demographics) return { title: "Welcome to Umeda", subtitle: "Osaka's Premier District", color: "from-blue-600 to-indigo-700" };
     
@@ -76,7 +78,7 @@ export default function SignageDisplay({ userType, isFast, demographics, parking
     <div className="relative w-full h-full bg-[#0a0a0a] overflow-hidden font-sans">
       <AnimatePresence mode="wait">
         
-        {/* DETECTION SPLASH: Triggers when cyclist approaches */}
+        {/* レベル1: 自転車検知の通知（パッと切り替わる合図） */}
         {showSplash && !isFast && (
           <motion.div
             key="splash"
@@ -99,7 +101,7 @@ export default function SignageDisplay({ userType, isFast, demographics, parking
           </motion.div>
         )}
 
-        {/* DANGER: SLOW DOWN - Professional Alert */}
+        {/* 警告画面: 自転車の速度が速すぎる場合（安全第一！） */}
         {isFast && (
           <motion.div
             key="danger"
@@ -127,7 +129,7 @@ export default function SignageDisplay({ userType, isFast, demographics, parking
           </motion.div>
         )}
 
-        {/* CYCLIST MODE: Professional Parking & Map */}
+        {/* モード1: 自転車利用者向け（マップと空き台数を表示） */}
         {!isFast && userType === 'cyclist' && !showSplash && (
           <motion.div
             key="cyclist"
@@ -136,7 +138,7 @@ export default function SignageDisplay({ userType, isFast, demographics, parking
             exit={{ opacity: 0 }}
             className="absolute inset-0 bg-[#0a2533] flex flex-col p-6 select-none"
           >
-            {/* Header: Compact */}
+            {/* ヘッダー部分 */}
             <div className="flex items-center justify-between mb-4 h-14 shrink-0">
               <div className="flex items-center gap-3">
                 <div className="w-10 h-10 bg-white rounded-xl flex items-center justify-center shadow-lg">
@@ -153,7 +155,7 @@ export default function SignageDisplay({ userType, isFast, demographics, parking
             </div>
 
             <div className="flex-1 min-h-0 flex gap-4 overflow-hidden">
-              {/* Left Column: Fixed Width */}
+              {/* 左カラム：最寄りの駐輪場情報 */}
               <div className="w-[280px] flex flex-col gap-4 shrink-0 h-full">
                 <motion.div
                   initial={{ x: -20, opacity: 0 }}
@@ -185,7 +187,7 @@ export default function SignageDisplay({ userType, isFast, demographics, parking
                   </div>
                 </motion.div>
 
-                {/* Sub Parking - Adjusted for space */}
+                {/* 他の駐輪場リスト */}
                 <div className="flex-1 flex flex-col gap-2 overflow-y-auto pr-1">
                    {Object.entries(parkingData).slice(1, 4).map(([name, data]: [string, any]) => (
                      <div key={name} className="bg-white/5 border border-white/10 rounded-xl p-3 flex items-center justify-between shrink-0">
@@ -201,7 +203,7 @@ export default function SignageDisplay({ userType, isFast, demographics, parking
                 </div>
               </div>
 
-              {/* Map: Takes remaining space */}
+              {/* マップ部分：ParkingMapコンポーネントを呼び出し */}
               <motion.div
                 initial={{ opacity: 0 }}
                 animate={{ opacity: 1 }}
@@ -218,7 +220,7 @@ export default function SignageDisplay({ userType, isFast, demographics, parking
               </motion.div>
             </div>
 
-            {/* Footer: Slim and high-contrast */}
+            {/* 安全のための注意喚起フッター */}
             <div className="h-10 bg-[#ffcc00] -mx-6 mt-4 flex items-center justify-center gap-4 px-6 text-black shrink-0">
                 <AlertTriangle size={18} className="animate-pulse" />
                 <span className="text-[10px] font-black uppercase tracking-widest leading-none">CAUTION: WALK WITH BICYCLE IN PASSAGE / 歩行者優先 押して歩きましょう</span>
@@ -226,7 +228,7 @@ export default function SignageDisplay({ userType, isFast, demographics, parking
           </motion.div>
         )}
 
-        {/* PEDESTRIAN MODE: Targeted Ads */}
+        {/* モード2: 歩行者向け（AI属性に基づいた広告を表示） */}
         {!isFast && (userType === 'pedestrian' || userType === 'none') && !showSplash && (
           <motion.div
             key="pedestrian"
@@ -236,6 +238,7 @@ export default function SignageDisplay({ userType, isFast, demographics, parking
             className="absolute inset-0"
           >
             <div className={`h-full w-full bg-gradient-to-br ${ad.color} p-12 flex flex-col justify-end relative overflow-hidden`}>
+              {/* 装飾用SVG背景 */}
               <div className="absolute inset-0 opacity-10 overflow-hidden pointer-events-none">
                 <svg width="100%" height="100%" viewBox="0 0 100 100" preserveAspectRatio="none">
                   <path d="M0 100 L100 0 L100 100 Z" fill="rgba(255,255,255,0.1)" />
@@ -243,6 +246,7 @@ export default function SignageDisplay({ userType, isFast, demographics, parking
               </div>
 
               <div className="relative z-10 max-w-4xl">
+                {/* 判定された属性のラベル表示 */}
                 {demographics && (
                   <motion.div
                     initial={{ x: -20, opacity: 0 }}
@@ -255,12 +259,14 @@ export default function SignageDisplay({ userType, isFast, demographics, parking
                     </span>
                   </motion.div>
                 )}
+                {/* 広告のメインタイトル */}
                 <motion.h2 
                   layoutId="ad-title"
                   className="text-[7vw] font-black text-white leading-none tracking-tighter mb-4 uppercase"
                 >
                   {ad.title}
                 </motion.h2>
+                {/* サブタイトル */}
                 <motion.p 
                   layoutId="ad-sub"
                   className="text-2xl font-medium text-white/90 leading-tight mb-12 italic max-w-2xl"
@@ -274,7 +280,7 @@ export default function SignageDisplay({ userType, isFast, demographics, parking
                 </div>
               </div>
 
-              {/* Bicycle Notice Banner for Pedestrians - Highly Visible */}
+              {/* 歩行者の視界の端に「自転車検知中」であることを示すバナー */}
               <motion.div 
                 initial={{ y: 20, opacity: 0 }}
                 animate={{ y: 0, opacity: 1 }}
