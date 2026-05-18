@@ -1,0 +1,11 @@
+{
+  "name": "Smart Bicycle Parking AI Signage",
+  "description": "AI-powered digital signage for Osaka Kita-ku. Detects cyclists/pedestrians, shows parking info, targeted ads, and collects demographic data.",
+  "requestFramePermissions": [
+    "camera"
+  ],
+  "majorCapabilities": [
+    "AI Vision",
+    "Real-time Data"
+  ]
+}
