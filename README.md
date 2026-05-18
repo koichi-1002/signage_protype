@@ -1,20 +1,39 @@
-<div align="center">
-<img width="1200" height="475" alt="GHBanner" src="https://github.com/user-attachments/assets/0aa67016-6eaf-458a-adb2-6e31a0763ed6" />
-</div>
+# 大阪キタ スマートサイネージ プロジェクト
 
-# Run and deploy your AI Studio app
+このプロジェクトは、AI Vision（画像認識）と リアルタイム・ウェブスクレイピングを組み合わせた、自転車利用者向けのスマート案内サインシステムです。
 
-This contains everything you need to run your app locally.
+## 主な機能
 
-View your app in AI Studio: https://ai.studio/apps/b3241d50-0139-4f74-9fd5-de385b929b2b
+### 1. AI Vision による動的な画面切り替え
+- **歩行者モード**: 普段は地域の広告や情報を表示します。
+- **自転車モード**: カメラが「自転車に乗っている人（Cyclist）」を検知すると、瞬時に駐輪場案内モードに切り替わります。
+- **表示の継続性**: 自転車がいなくなった後も、迷わず案内を確認できるよう**5秒間**は案内画面を維持します。
 
-## Run Locally
+### 2. リアルタイム駐輪場情報（スクレイピング）
+提携している駐輪場空き情報サイト（neconome.com）から、15分おきに最新の状態を抽出しています。
+- **梅田東 / サイカパーク梅田東**
+- **キタエリア茶屋町**
 
-**Prerequisites:**  Node.js
+### 3. 最短経路の自動計算とマップ表示
+現在地から、**空きがある最も近い駐輪場**を特定し、そこまでの最短ルートをマップ上に表示します。
 
+---
 
-1. Install dependencies:
-   `npm install`
-2. Set the `GEMINI_API_KEY` in [.env.local](.env.local) to your Gemini API key
-3. Run the app:
-   `npm run dev`
+## スクレイピングの仕組み（技術解説）
+
+本システムでは、以下の手順で「リアルタイムな空き台数」を取得しています。
+
+1. **サーバーサイド処理**: サーバー（Node.js/Express）側で定期実行（Cron形式）しています。
+2. **データの取得**: `axios` ライブラリを使用して、指定された駐輪場情報のHTMLをまるごと取得します。
+3. **解析（パース）**: `cheerio` ライブラリを使用して、HTMLの中から特定のパターン（例：「現在の空きスペースは26台です」など）を正規表現やセレクタを使って抽出します。
+4. **反映**: 抽出された数値に基づいて、フロントエンドのマップやステータス表示が自動的に更新されます。
+
+## 使用技術
+- **Frontend**: React, Tailwind CSS, motion (Framer Motion)
+- **AI/Vision**: TensorFlow.js, COCO-SSD (ブラウザでの物体のリアルタイム検知)
+- **Backend**: Express (スクレイピングロジックの管理)
+- **Data Source**: axios, cheerio (ウェブスクレイピング)
+
+## 注意事項
+- このシステムはプロトタイプです。カメラの使用許可をブラウザで与える必要があります。
+- マップの経路表示は、取得した位置データを基に計算されています。
