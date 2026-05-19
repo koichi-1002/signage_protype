@@ -68,7 +68,7 @@ export default function App() {
           cyclistLingerTimer.current = setTimeout(() => {
             setDisplayUserType(detectionState.userType);
             cyclistLingerTimer.current = null;
-          }, 5000);
+          }, 15000);
         }
       } else {
         // それ以外（もともと歩行者など）なら即座に反映
