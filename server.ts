@@ -4,6 +4,8 @@ import path from 'path';
 import axios from 'axios';
 import * as cheerio from 'cheerio';
 import { fileURLToPath } from 'url';
+import fs from 'fs';
+import Database from 'better-sqlite3';
 
 // ESモジュール環境で __filename / __dirname を使えるようにする
 const __filename = fileURLToPath(import.meta.url);
@@ -39,61 +41,275 @@ async function startServer() {
   const app = express();
 
   // JSONデータを受け取るための設定
-  // 画像解析ログなど、大きめのJSONにも対応できるように10MBまで許可
   app.use(express.json({ limit: '10mb' }));
 
   const PORT = 3000;
 
   // ------------------------------------------------------------
+  // SQLite DB設定
+  // ------------------------------------------------------------
+
+  // dataフォルダがなければ作成する
+  const dataDir = path.join(process.cwd(), 'data');
+  if (!fs.existsSync(dataDir)) {
+    fs.mkdirSync(dataDir);
+  }
+
+  // SQLiteのDBファイル
+  const dbPath = path.join(dataDir, 'signage.db');
+
+  // DBへ接続する。ファイルがなければ自動作成される
+  const db = new Database(dbPath);
+
+  // ------------------------------------------------------------
+  // テーブル作成
+  // ------------------------------------------------------------
+
+  // 駐輪場情報テーブル
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS parking_data (
+      parking_id TEXT PRIMARY KEY,
+      parking_name TEXT NOT NULL,
+      capacity INTEGER NOT NULL,
+      available_count INTEGER NOT NULL,
+      status TEXT NOT NULL,
+      lat REAL NOT NULL,
+      lng REAL NOT NULL,
+      update_time TEXT NOT NULL
+    );
+  `);
+
+  // AI検知ログテーブル
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS detection_logs (
+      id INTEGER PRIMARY KEY,
+      timestamp TEXT NOT NULL,
+      user_type TEXT,
+      age TEXT,
+      gender TEXT,
+      speed REAL,
+      stay_time REAL
+    );
+  `);
+
+  // 駐輪場情報取得状態テーブル
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS parking_fetch_status (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      is_error INTEGER NOT NULL,
+      message TEXT NOT NULL,
+      last_success_time TEXT NOT NULL,
+      last_error_time TEXT NOT NULL
+    );
+  `);
+
+  // ------------------------------------------------------------
   // 駐輪場マスタ情報
   // ------------------------------------------------------------
-  // parking_id と capacity は neconome から直接取っているわけではなく、
-  // テスト仕様書に合わせるため、システム側で持つ固定情報として定義する
-  const parkingMaster: Record<string, { parking_id: string; capacity: number }> = {
+
+  const parkingMaster: Record<string, {
+    parking_id: string;
+    capacity: number;
+    lat: number;
+    lng: number;
+  }> = {
     "梅田東": {
       parking_id: "P001",
       capacity: 100,
-    },
-    "サイカパーク梅田東": {
-      parking_id: "P002",
-      capacity: 120,
-    },
-    "キタエリア茶屋町": {
-      parking_id: "P003",
-      capacity: 80,
-    },
-  };
-
-  // ------------------------------------------------------------
-  // 駐輪場の現在データ
-  // ------------------------------------------------------------
-  // データベースの代わりに、プロトタイプとしてメモリ上に保持する
-  let parkingData: Record<string, ParkingData> = {
-    "梅田東": {
-      status: "不明",
-      count: 0,
-      updated: new Date().toISOString(),
       lat: 34.7061,
       lng: 135.4983,
     },
     "サイカパーク梅田東": {
-      status: "不明",
-      count: 0,
-      updated: new Date().toISOString(),
+      parking_id: "P002",
+      capacity: 120,
       lat: 34.7055,
       lng: 135.5012,
     },
     "キタエリア茶屋町": {
-      status: "不明",
-      count: 0,
-      updated: new Date().toISOString(),
+      parking_id: "P003",
+      capacity: 80,
       lat: 34.7073,
       lng: 135.4994,
     },
   };
 
-  // AI検知のログをメモリ上に保存する配列
-  const detectionLogs: any[] = [];
+  // ------------------------------------------------------------
+  // 初期データ投入
+  // ------------------------------------------------------------
+
+  function initializeParkingData() {
+    const now = new Date().toISOString();
+
+    const insert = db.prepare(`
+      INSERT OR IGNORE INTO parking_data (
+        parking_id,
+        parking_name,
+        capacity,
+        available_count,
+        status,
+        lat,
+        lng,
+        update_time
+      )
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+
+    for (const [parkingName, master] of Object.entries(parkingMaster)) {
+      insert.run(
+        master.parking_id,
+        parkingName,
+        master.capacity,
+        0,
+        "不明",
+        master.lat,
+        master.lng,
+        now
+      );
+    }
+  }
+
+  function initializeParkingFetchStatus() {
+    const now = new Date().toISOString();
+
+    db.prepare(`
+      INSERT OR IGNORE INTO parking_fetch_status (
+        id,
+        is_error,
+        message,
+        last_success_time,
+        last_error_time
+      )
+      VALUES (1, 0, '正常', ?, '')
+    `).run(now);
+  }
+
+  initializeParkingData();
+  initializeParkingFetchStatus();
+
+  // ------------------------------------------------------------
+  // DB読み書き用関数
+  // ------------------------------------------------------------
+
+  /**
+   * DBから画面表示用の駐輪場データを取得する
+   * フロント側は今まで通り「駐輪場名をキーにしたオブジェクト」を期待しているため、その形式に変換する
+   */
+  function getParkingDataForFrontend(): Record<string, ParkingData> {
+    const rows = db.prepare(`
+      SELECT
+        parking_name,
+        available_count,
+        status,
+        lat,
+        lng,
+        update_time
+      FROM parking_data
+      ORDER BY parking_id
+    `).all() as any[];
+
+    const result: Record<string, ParkingData> = {};
+
+    for (const row of rows) {
+      result[row.parking_name] = {
+        status: row.status,
+        count: row.available_count,
+        updated: row.update_time,
+        lat: row.lat,
+        lng: row.lng,
+      };
+    }
+
+    return result;
+  }
+
+  /**
+   * DBからテスト仕様書No.6用の形式で駐輪場データを取得する
+   */
+  function getParkingDataForTest(): TestParkingData[] {
+    const rows = db.prepare(`
+      SELECT
+        parking_id,
+        parking_name,
+        capacity,
+        available_count,
+        update_time
+      FROM parking_data
+      ORDER BY parking_id
+    `).all() as TestParkingData[];
+
+    return rows;
+  }
+
+  /**
+   * 指定された駐輪場の空き台数をDBに保存する
+   */
+  function updateParkingCount(parkingName: string, count: number) {
+    const now = new Date().toISOString();
+    const status = count > 0 ? "空車" : "満車";
+
+    db.prepare(`
+      UPDATE parking_data
+      SET
+        available_count = ?,
+        status = ?,
+        update_time = ?
+      WHERE parking_name = ?
+    `).run(count, status, now, parkingName);
+  }
+
+  /**
+   * 通信状態を正常としてDBに保存する
+   */
+  function saveFetchSuccess() {
+    const now = new Date().toISOString();
+
+    db.prepare(`
+      UPDATE parking_fetch_status
+      SET
+        is_error = 0,
+        message = ?,
+        last_success_time = ?
+      WHERE id = 1
+    `).run("正常に駐輪場情報を取得しました。", now);
+  }
+
+  /**
+   * 通信状態を異常としてDBに保存する
+   */
+  function saveFetchError() {
+    const now = new Date().toISOString();
+
+    db.prepare(`
+      UPDATE parking_fetch_status
+      SET
+        is_error = 1,
+        message = ?,
+        last_error_time = ?
+      WHERE id = 1
+    `).run("駐輪場情報サーバへの通信に失敗しました。直前の情報を表示しています。", now);
+  }
+
+  /**
+   * 駐輪場情報取得状態をDBから取得する
+   */
+  function getParkingFetchStatus(): ParkingFetchStatus {
+    const row = db.prepare(`
+      SELECT
+        is_error,
+        message,
+        last_success_time,
+        last_error_time
+      FROM parking_fetch_status
+      WHERE id = 1
+    `).get() as any;
+
+    return {
+      is_error: row.is_error === 1,
+      message: row.message,
+      last_success_time: row.last_success_time,
+      last_error_time: row.last_error_time,
+    };
+  }
 
   // ------------------------------------------------------------
   // No.9 通信異常時表示テスト用の状態管理
@@ -102,18 +318,10 @@ async function startServer() {
   // true のとき、駐輪場情報サーバへの通信失敗を意図的に再現する
   let isParkingServerErrorMode = false;
 
-  // 駐輪場情報取得の状態を保持する
-  let parkingFetchStatus: ParkingFetchStatus = {
-    is_error: false,
-    message: "正常",
-    last_success_time: new Date().toISOString(),
-    last_error_time: "",
-  };
-
   // ------------------------------------------------------------
   // 駐輪場情報取得元URL
   // ------------------------------------------------------------
-  // neconome の空き情報ページからスクレイピングする
+
   const PARKING_URLS: Record<string, string> = {
     "梅田東": "https://www.neconome.com/S0K01.html?bkn_cd=016144&tab=2",
     "サイカパーク梅田東": "https://www.neconome.com/S0K01.html?bkn_cd=016144&tab=2",
@@ -121,15 +329,14 @@ async function startServer() {
   };
 
   /**
-   * neconome から駐輪場の空き台数を取得する関数
+   * neconome から駐輪場の空き台数を取得し、DBへ保存する関数
    */
   async function scrapeParkingData() {
     console.log("Scraping parking data from neconome...");
 
     for (const [name, url] of Object.entries(PARKING_URLS)) {
       try {
-        // No.9テスト用：
-        // 通信異常モードがONの場合、外部の駐輪場情報サーバへの通信失敗を再現する
+        // No.9テスト用：通信異常モードがONの場合、通信失敗を再現する
         if (isParkingServerErrorMode) {
           throw new Error("テスト用：駐輪場情報サーバへの通信失敗を再現しています。");
         }
@@ -137,7 +344,6 @@ async function startServer() {
         // 対象ページのHTMLを取得する
         const response = await axios.get(url, {
           headers: {
-            // ブラウザからのアクセスに近づけるためUser-Agentを指定
             'User-Agent':
               'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/114.0.0.0 Safari/537.36',
             'Accept':
@@ -147,16 +353,16 @@ async function startServer() {
           timeout: 10000,
         });
 
-        // cheerioでHTMLを解析できる形に変換する
+        // cheerioでHTMLを解析する
         const $ = cheerio.load(response.data);
 
         // HTML内の文字列をまとめて取得し、空白を除去する
         const pageText = $.text().replace(/\s+/g, '');
 
-        // 「現在の空きスペースは〇台です」という文章から空き台数を抽出する
+        // 「現在の空きスペースは〇台です」から台数を取得
         const vacantMatch = pageText.match(/現在の空きスペースは(\d+)台/);
 
-        // 予備処理として、HTML内の「〇台」という表現から数値を取得する
+        // 予備として「〇台」の表現から台数を取得
         const countMatch = response.data.match(/(\d+)台/);
 
         let count = 0;
@@ -167,7 +373,7 @@ async function startServer() {
           count = parseInt(countMatch[1], 10);
         }
 
-        // クラス名から台数らしき値を取得する予備処理
+        // クラス名から台数を取得する予備処理
         if (count === 0) {
           const classCount = $('.vacant_num, .count, .available').text().trim();
 
@@ -176,65 +382,20 @@ async function startServer() {
           }
         }
 
-        // 空き台数からステータスを判定する
-        const status = count > 0 ? "空車" : pageText.includes("満車") ? "満車" : "不明";
+        // DBに保存する
+        updateParkingCount(name, count);
 
-        const now = new Date().toISOString();
-
-        // 取得したデータでメモリ上の駐輪場情報を更新する
-        parkingData[name] = {
-          ...parkingData[name],
-          status,
-          count,
-          updated: now,
-        };
-
-        // 正常に取得できた場合、取得状態を正常に更新する
-        parkingFetchStatus = {
-          is_error: false,
-          message: "正常に駐輪場情報を取得しました。",
-          last_success_time: now,
-          last_error_time: parkingFetchStatus.last_error_time,
-        };
+        // 通信成功状態をDBに保存する
+        saveFetchSuccess();
       } catch (error) {
-        // スクレイピングに失敗してもサーバー全体は止めない
-        // parkingData は更新しないため、直前に取得できていた情報が保持される
+        // 通信失敗してもサーバーは止めない
+        // DBのparking_dataは更新しないため、直前情報が残る
         console.error(`Error scraping ${name}:`, error);
 
-        parkingFetchStatus = {
-          is_error: true,
-          message: "駐輪場情報サーバへの通信に失敗しました。直前の情報を表示しています。",
-          last_success_time: parkingFetchStatus.last_success_time,
-          last_error_time: new Date().toISOString(),
-        };
+        // 通信エラー状態をDBに保存する
+        saveFetchError();
       }
     }
-  }
-
-  /**
-   * 既存の parkingData を、テスト仕様書No.6の形式に変換する関数
-   */
-  function convertToTestParkingData(): TestParkingData[] {
-    return Object.entries(parkingData).map(([parkingName, data]) => {
-      const master = parkingMaster[parkingName];
-
-      return {
-        // 駐輪場ID
-        parking_id: master?.parking_id ?? "UNKNOWN",
-
-        // 駐輪場名
-        parking_name: parkingName,
-
-        // 収容台数
-        capacity: master?.capacity ?? 0,
-
-        // 空き台数
-        available_count: data.count ?? 0,
-
-        // 更新日時
-        update_time: data.updated ?? new Date().toISOString(),
-      };
-    });
   }
 
   // サーバー起動時に1回スクレイピングを実行する
@@ -249,19 +410,16 @@ async function startServer() {
 
   /**
    * 画面表示用API
-   * 既存のReact画面が使っているため、形式は変更しない
    */
   app.get('/api/parking', (req, res) => {
-    res.json(parkingData);
+    res.json(getParkingDataForFrontend());
   });
 
   /**
    * テスト仕様書No.6用API
-   * parking_id、parking_name、capacity、available_count、update_time を返す
    */
   app.get('/api/test-parking', (req, res) => {
-    const testParkingData = convertToTestParkingData();
-    res.json(testParkingData);
+    res.json(getParkingDataForTest());
   });
 
   /**
@@ -271,37 +429,23 @@ async function startServer() {
   app.get('/api/test-nearest-parking', (req, res) => {
     const now = new Date().toISOString();
 
-    // 梅田東：現在地から近く、空きあり
-    // サイカパーク梅田東：空きありだが、梅田東より遠い
-    // キタエリア茶屋町：空き台数は多いが、距離がやや遠い
-    parkingData = {
-      "梅田東": {
-        status: "空車",
-        count: 5,
-        updated: now,
-        lat: 34.7061,
-        lng: 135.4983,
-      },
-      "サイカパーク梅田東": {
-        status: "空車",
-        count: 20,
-        updated: now,
-        lat: 34.7055,
-        lng: 135.5012,
-      },
-      "キタエリア茶屋町": {
-        status: "空車",
-        count: 30,
-        updated: now,
-        lat: 34.7073,
-        lng: 135.4994,
-      },
-    };
+    const update = db.prepare(`
+      UPDATE parking_data
+      SET
+        available_count = ?,
+        status = ?,
+        update_time = ?
+      WHERE parking_name = ?
+    `);
+
+    update.run(5, "空車", now, "梅田東");
+    update.run(20, "空車", now, "サイカパーク梅田東");
+    update.run(30, "空車", now, "キタエリア茶屋町");
 
     res.json({
-      message: "No.7 最短距離案内テスト用データを設定しました。",
+      message: "No.7 最短距離案内テスト用データをDBに設定しました。",
       expected_nearest_parking: "梅田東",
-      parkingData,
+      parkingData: getParkingDataForFrontend(),
     });
   });
 
@@ -311,54 +455,57 @@ async function startServer() {
    * 例: /api/test-update-parking?name=梅田東&count=3
    */
   app.get('/api/test-update-parking', (req, res) => {
-    // クエリパラメータから駐輪場名と変更後の空き台数を取得する
     const name = req.query.name as string;
     const countText = req.query.count as string;
-
-    // countを数値に変換する
     const count = parseInt(countText, 10);
 
-    // 駐輪場名が存在しない場合はエラーを返す
-    if (!name || !parkingData[name]) {
+    // 指定された駐輪場が存在するか確認する
+    const target = db.prepare(`
+      SELECT parking_name
+      FROM parking_data
+      WHERE parking_name = ?
+    `).get(name) as any;
+
+    if (!name || !target) {
+      const names = db.prepare(`
+        SELECT parking_name
+        FROM parking_data
+        ORDER BY parking_id
+      `).all() as any[];
+
       return res.status(400).json({
         message: "指定された駐輪場が存在しません。",
-        available_names: Object.keys(parkingData),
+        available_names: names.map((row) => row.parking_name),
       });
     }
 
-    // countが数値でない場合はエラーを返す
     if (isNaN(count)) {
       return res.status(400).json({
         message: "countには数値を指定してください。",
       });
     }
 
-    // 空き台数を更新する
-    parkingData[name] = {
-      ...parkingData[name],
-      count,
-      status: count > 0 ? "空車" : "満車",
-      updated: new Date().toISOString(),
-    };
+    updateParkingCount(name, count);
 
-    // 更新後のデータを返す
+    const updated = db.prepare(`
+      SELECT
+        parking_name,
+        available_count,
+        status,
+        update_time
+      FROM parking_data
+      WHERE parking_name = ?
+    `).get(name) as any;
+
     res.json({
-      message: "駐輪場の空き台数を更新しました。",
-      updated_parking: {
-        parking_name: name,
-        available_count: parkingData[name].count,
-        status: parkingData[name].status,
-        update_time: parkingData[name].updated,
-      },
+      message: "駐輪場の空き台数をDB上で更新しました。",
+      updated_parking: updated,
     });
   });
 
   /**
    * テスト仕様書No.9用API
    * 通信異常モードをON/OFFする
-   * 例:
-   * /api/test-parking-error?mode=on
-   * /api/test-parking-error?mode=off
    */
   app.get('/api/test-parking-error', (req, res) => {
     const mode = req.query.mode as string;
@@ -378,7 +525,7 @@ async function startServer() {
     res.json({
       message: `通信異常モードを ${isParkingServerErrorMode ? "ON" : "OFF"} にしました。`,
       isParkingServerErrorMode,
-      parkingFetchStatus,
+      parkingFetchStatus: getParkingFetchStatus(),
     });
   });
 
@@ -391,8 +538,8 @@ async function startServer() {
 
     res.json({
       message: "駐輪場情報の再取得処理を実行しました。",
-      parkingFetchStatus,
-      parkingData,
+      parkingFetchStatus: getParkingFetchStatus(),
+      parkingData: getParkingDataForFrontend(),
     });
   });
 
@@ -400,55 +547,125 @@ async function startServer() {
    * 駐輪場情報取得状態を確認するAPI
    */
   app.get('/api/parking-fetch-status', (req, res) => {
-    res.json(parkingFetchStatus);
+    res.json(getParkingFetchStatus());
   });
 
   /**
-   * AIの検知結果ログを受け取るAPI
+   * AIの検知結果ログをDBに保存するAPI
    */
   app.post('/api/logs', (req, res) => {
     const { userType, age, gender, speed, stayTime } = req.body;
+    const id = Date.now();
+    const timestamp = new Date().toISOString();
 
-    const logEntry = {
-      id: Date.now(),
-      timestamp: new Date().toISOString(),
+    db.prepare(`
+      INSERT INTO detection_logs (
+        id,
+        timestamp,
+        user_type,
+        age,
+        gender,
+        speed,
+        stay_time
+      )
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      id,
+      timestamp,
+      userType ?? null,
+      age ?? null,
+      gender ?? null,
+      speed ?? null,
+      stayTime ?? null
+    );
+
+    res.status(201).json({
+      id,
+      timestamp,
       userType,
       age,
       gender,
       speed,
       stayTime,
-    };
-
-    detectionLogs.push(logEntry);
-
-    res.status(201).json(logEntry);
+    });
   });
 
   /**
    * 分析画面用API
    */
   app.get('/api/analytics', (req, res) => {
+    const totalDetections = db.prepare(`
+      SELECT COUNT(*) AS count
+      FROM detection_logs
+    `).get() as any;
+
+    const pedestrianCount = db.prepare(`
+      SELECT COUNT(*) AS count
+      FROM detection_logs
+      WHERE user_type = 'pedestrian'
+    `).get() as any;
+
+    const cyclistCount = db.prepare(`
+      SELECT COUNT(*) AS count
+      FROM detection_logs
+      WHERE user_type = 'cyclist'
+    `).get() as any;
+
+    const maleCount = db.prepare(`
+      SELECT COUNT(*) AS count
+      FROM detection_logs
+      WHERE gender = 'male'
+    `).get() as any;
+
+    const femaleCount = db.prepare(`
+      SELECT COUNT(*) AS count
+      FROM detection_logs
+      WHERE gender = 'female'
+    `).get() as any;
+
+    const ageCount = (age: string) => {
+      const row = db.prepare(`
+        SELECT COUNT(*) AS count
+        FROM detection_logs
+        WHERE age = ?
+      `).get(age) as any;
+
+      return row.count;
+    };
+
+    const logs = db.prepare(`
+      SELECT
+        id,
+        timestamp,
+        user_type AS userType,
+        age,
+        gender,
+        speed,
+        stay_time AS stayTime
+      FROM detection_logs
+      ORDER BY timestamp DESC
+      LIMIT 50
+    `).all();
+
     const stats = {
-      totalDetections: detectionLogs.length,
+      totalDetections: totalDetections.count,
       byType: {
-        pedestrian: detectionLogs.filter((log) => log.userType === 'pedestrian').length,
-        cyclist: detectionLogs.filter((log) => log.userType === 'cyclist').length,
+        pedestrian: pedestrianCount.count,
+        cyclist: cyclistCount.count,
       },
       byGender: {
-        male: detectionLogs.filter((log) => log.gender === 'male').length,
-        female: detectionLogs.filter((log) => log.gender === 'female').length,
+        male: maleCount.count,
+        female: femaleCount.count,
       },
       byAge: {
-        '10s': detectionLogs.filter((log) => log.age === '10s').length,
-        '20s': detectionLogs.filter((log) => log.age === '20s').length,
-        '30s': detectionLogs.filter((log) => log.age === '30s').length,
-        '40s': detectionLogs.filter((log) => log.age === '40s').length,
-        '50s': detectionLogs.filter((log) => log.age === '50s').length,
-        '60+': detectionLogs.filter((log) => log.age === '60+').length,
+        '10s': ageCount('10s'),
+        '20s': ageCount('20s'),
+        '30s': ageCount('30s'),
+        '40s': ageCount('40s'),
+        '50s': ageCount('50s'),
+        '60+': ageCount('60+'),
       },
-
-      // 直近50件だけ返す
-      logs: detectionLogs.slice(-50),
+      logs,
     };
 
     res.json(stats);
@@ -459,7 +676,6 @@ async function startServer() {
   // ------------------------------------------------------------
 
   if (process.env.NODE_ENV !== 'production') {
-    // 開発時はViteのミドルウェアをExpressに接続する
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
@@ -467,7 +683,6 @@ async function startServer() {
 
     app.use(vite.middlewares);
   } else {
-    // 本番時はdistフォルダの静的ファイルを配信する
     const distPath = path.join(process.cwd(), 'dist');
 
     app.use(express.static(distPath));
@@ -483,6 +698,7 @@ async function startServer() {
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`Server running on http://localhost:${PORT}`);
+    console.log(`SQLite DB: ${dbPath}`);
     console.log(`Parking API: http://localhost:${PORT}/api/parking`);
     console.log(`Test Parking API: http://localhost:${PORT}/api/test-parking`);
     console.log(`Test Nearest Parking API: http://localhost:${PORT}/api/test-nearest-parking`);
