@@ -259,6 +259,7 @@ useEffect(() => {
       //   console.error("Detection log error:", err);
       // });
       //ここまで
+      }
     }
     
 
