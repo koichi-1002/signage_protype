@@ -3,12 +3,88 @@ import * as tf from '@tensorflow/tfjs';
 import * as cocoSsd from '@tensorflow-models/coco-ssd';
 import { analyzeDemographics, DemographicData } from '../lib/gemini';
 
+type UserType = 'pedestrian' | 'cyclist' | 'none';
+type BBox = [number, number, number, number]; // x, y, width, height
+
+type Point = {
+  x: number;
+  y: number;
+};
+
+function getCenter(bbox: BBox): Point {
+  return {
+    x: bbox[0] + bbox[2] / 2,
+    y: bbox[1] + bbox[3] / 2,
+  };
+}
+
+function getBottomCenter(bbox: BBox): Point {
+  return {
+    x: bbox[0] + bbox[2] / 2,
+    y: bbox[1] + bbox[3] * 0.85,
+  };
+}
+
+function getDistance(a: Point, b: Point): number {
+  return Math.sqrt((a.x - b.x) ** 2 + (a.y - b.y) ** 2);
+}
+
+function getIoU(a: BBox, b: BBox): number {
+  const ax1 = a[0];
+  const ay1 = a[1];
+  const ax2 = a[0] + a[2];
+  const ay2 = a[1] + a[3];
+
+  const bx1 = b[0];
+  const by1 = b[1];
+  const bx2 = b[0] + b[2];
+  const by2 = b[1] + b[3];
+
+  const ix1 = Math.max(ax1, bx1);
+  const iy1 = Math.max(ay1, by1);
+  const ix2 = Math.min(ax2, bx2);
+  const iy2 = Math.min(ay2, by2);
+
+  const iw = Math.max(0, ix2 - ix1);
+  const ih = Math.max(0, iy2 - iy1);
+  const intersection = iw * ih;
+
+  const union = a[2] * a[3] + b[2] * b[3] - intersection;
+  return union === 0 ? 0 : intersection / union;
+}
+
+function isPersonNearVehicle(personBox: BBox, vehicleBox: BBox): boolean {
+  const personBottom = getBottomCenter(personBox);
+  const vehicleCenter = getCenter(vehicleBox);
+
+  const distance = getDistance(personBottom, vehicleCenter);
+  const overlap = getIoU(personBox, vehicleBox);
+
+  // 近接しきい値。画面サイズやカメラ距離で調整する
+  const threshold = Math.max(80, Math.min(personBox[3], vehicleBox[2]) * 0.9);
+
+  return distance < threshold || overlap > 0.03;
+}
+
+function getLargestPrediction<T extends { bbox: number[] }>(items: T[]): T | null {
+  if (items.length === 0) return null;
+
+  return items.reduce((largest, current) => {
+    const largestArea = largest.bbox[2] * largest.bbox[3];
+    const currentArea = current.bbox[2] * current.bbox[3];
+    return currentArea > largestArea ? current : largest;
+  });
+}
+
 interface VisionEngineProps {
   // 検知結果を外部（App.tsxなど）に伝えるためのコールバック
   onDetection: (data: {
     userType: 'pedestrian' | 'cyclist' | 'none';
     demographics?: DemographicData | null;
     isFast?: boolean;
+    stayTime?: number;
+    speed?: number;
+    confidence?: number;
   }) => void;
   isActive: boolean; // 現在このコンポーネントが稼働すべきかどうか
 }
@@ -24,6 +100,11 @@ export default function VisionEngine({ onDetection, isActive }: VisionEngineProp
   
   // demographic（属性解析）を過剰に実行しないための管理
   const lastCaptureTime = useRef(0);
+  const currentUserTypeRef = useRef<UserType>('none');
+  const firstSeenTimeRef = useRef<number | null>(null);
+  const lastTargetCenterRef = useRef<{ x: number; y: number; t: number } | null>(null);
+  const lastLogTimeRef = useRef(0);
+  const latestDemographicsRef = useRef<DemographicData | null>(null);
   const isAnalyzing = useRef(false);
   const [isRateLimited, setIsRateLimited] = useState(false);
 
@@ -43,49 +124,131 @@ export default function VisionEngine({ onDetection, isActive }: VisionEngineProp
     loadModel();
   }, []);
 
-  // リアルタイムでの物体検知ループ
-  useEffect(() => {
-    if (!isActive) return;
+// リアルタイムでの物体検知ループ
+useEffect(() => {
+  if (!isActive) return;
 
-    let animationId: number;
-    const detect = async () => {
-      if (model && videoRef.current && videoRef.current.readyState === 4) {
-        // 現在のビデオフレームから物体を検知
-        const predictions = await model.detect(videoRef.current);
-        
-        // 「人」と「自転車/バイク」をフィルタリング
-        const people = predictions.filter(p => p.class === 'person');
-        const bicycles = predictions.filter(p => p.class === 'bicycle' || p.class === 'motorcycle');
+  let animationId: number;
 
-        // 検知結果に基づいてユーザータイプを決定
-        let userType: 'pedestrian' | 'cyclist' | 'none' = 'none';
-        if (bicycles.length > 0) {
-          userType = 'cyclist';
-        } else if (people.length > 0) {
-          userType = 'pedestrian';
-        }
+  const detect = async () => {
+    if (model && videoRef.current && videoRef.current.readyState === 4) {
+      // 現在のビデオフレームから物体を検知
+      const predictions = await model.detect(videoRef.current);
 
-        // 速度検知（このプロトタイプではデモ用にランダムで「速すぎる」判定をシミュレート）
-        const isFast = userType === 'cyclist' && Math.random() > 0.95; 
+      const MIN_SCORE = 0.5;
 
-        // 属性解析（年齢・性別の推定）
-        // 誰かを検知しており、かつ前回の解析から30秒以上経過している場合にのみ実行
-        const now = Date.now();
-        if (userType !== 'none' && !isAnalyzing.current && now - lastCaptureTime.current > 30000) {
-          lastCaptureTime.current = now;
-          captureAndAnalyze();
-        }
+      // 「人」をフィルタリング
+      const people = predictions.filter(
+        p => p.class === 'person' && (p.score ?? 0) >= MIN_SCORE
+      );
 
-        // 親コンポーネントに検知結果を送信
-        onDetection({ userType, isFast });
+      // 「自転車/バイク」をフィルタリング
+      const vehicles = predictions.filter(
+        p =>
+          (p.class === 'bicycle' || p.class === 'motorcycle') &&
+          (p.score ?? 0) >= MIN_SCORE
+      );
+
+      // 人と自転車/バイクの位置関係から cyclist を判定
+      const cyclistPerson = people.find(person =>
+        vehicles.some(vehicle =>
+          isPersonNearVehicle(person.bbox as BBox, vehicle.bbox as BBox)
+        )
+      );
+
+      let userType: UserType = 'none';
+      let targetCenter: Point | null = null;
+      let confidence = 0;
+
+      if (cyclistPerson) {
+        userType = 'cyclist';
+        targetCenter = getCenter(cyclistPerson.bbox as BBox);
+        confidence = cyclistPerson.score ?? 0;
+      } else if (people.length > 0) {
+        const mainPerson = getLargestPrediction(people);
+        userType = 'pedestrian';
+        targetCenter = mainPerson ? getCenter(mainPerson.bbox as BBox) : null;
+        confidence = mainPerson?.score ?? 0;
       }
-      // 次のフレームで再実行（ループ）
-      animationId = requestAnimationFrame(detect);
-    };
 
-    detect();
-    return () => cancelAnimationFrame(animationId);
-  }, [model, isActive, onDetection]);
+      // stay_time を計算
+      const now = Date.now();
+
+      if (userType === 'none') {
+        firstSeenTimeRef.current = null;
+        lastTargetCenterRef.current = null;
+      } else if (
+        currentUserTypeRef.current !== userType ||
+        firstSeenTimeRef.current === null
+      ) {
+        firstSeenTimeRef.current = now;
+      }
+
+      const stayTime =
+        userType !== 'none' && firstSeenTimeRef.current !== null
+          ? (now - firstSeenTimeRef.current) / 1000
+          : 0;
+
+      // 画面内の移動速度を計算 px/sec
+      let speedPxPerSec = 0;
+
+      if (
+        targetCenter &&
+        lastTargetCenterRef.current &&
+        currentUserTypeRef.current === userType
+      ) {
+        const dt = (now - lastTargetCenterRef.current.t) / 1000;
+
+        if (dt > 0) {
+          const distance = getDistance(targetCenter, lastTargetCenterRef.current);
+          speedPxPerSec = distance / dt;
+        }
+      }
+
+      if (targetCenter) {
+        lastTargetCenterRef.current = {
+          x: targetCenter.x,
+          y: targetCenter.y,
+          t: now,
+        };
+      }
+
+      currentUserTypeRef.current = userType;
+
+      // 危険速度判定。しきい値は実験で調整する
+      const FAST_THRESHOLD_PX_PER_SEC = 350;
+      const isFast =
+        userType === 'cyclist' && speedPxPerSec > FAST_THRESHOLD_PX_PER_SEC;
+
+      // 属性解析（年齢・性別の推定）
+      // 誰かを検知しており、かつ前回の解析から30秒以上経過している場合にのみ実行
+      if (
+        userType !== 'none' &&
+        !isAnalyzing.current &&
+        now - lastCaptureTime.current > 30000
+      ) {
+        lastCaptureTime.current = now;
+        captureAndAnalyze();
+      }
+
+      // 親コンポーネントに検知結果を送信
+      onDetection({
+        userType,
+        isFast,
+        stayTime,
+        speed: speedPxPerSec,
+        confidence,
+      });
+    }
+
+    // 次のフレームで再実行（ループ）
+    animationId = requestAnimationFrame(detect);
+  };
+
+  detect();
+
+  return () => cancelAnimationFrame(animationId);
+}, [model, isActive, onDetection]);
 
   /**
    * 現在のカメラ映像をキャプチャし、Gemini APIを使って属性解析を行う関数
