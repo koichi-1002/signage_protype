@@ -239,7 +239,28 @@ useEffect(() => {
         speed: speedPxPerSec,
         confidence,
       });
+      // ログ保存：毎フレーム送ると多すぎるため、1秒に1回だけ送る
+      if (userType !== 'none' && now - lastLogTimeRef.current > 1000) {
+        lastLogTimeRef.current = now;
+      //コメント外したらログ保存
+      //   const demographics = latestDemographicsRef.current;
+
+      //   fetch('/api/logs', {
+      //     method: 'POST',
+      //     headers: { 'Content-Type': 'application/json' },
+      //     body: JSON.stringify({
+      //     userType,
+      //     age: demographics?.age ?? null,
+      //     gender: demographics?.gender ?? null,
+      //     speed: Math.round(speedPxPerSec),
+      //     stayTime: Math.round(stayTime * 10) / 10,
+      //   }),
+      // }).catch(err => {
+      //   console.error("Detection log error:", err);
+      // });
+      //ここまで
     }
+    
 
     // 次のフレームで再実行（ループ）
     animationId = requestAnimationFrame(detect);
@@ -281,24 +302,12 @@ useEffect(() => {
       setTimeout(() => setIsRateLimited(false), 60000);
     } else if (result) {
       setIsRateLimited(false);
-      onDetection({ userType: 'pedestrian', demographics: result });
-      
-      // 統計のためにサーバー側にログを送信
-      try {
-        await fetch('/api/logs', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            userType: 'pedestrian',
-            age: result.age,
-            gender: result.gender,
-            speed: 0,
-            stayTime: 0
-          })
-        });
-      } catch (err) {
-        console.error("Log error:", err);
-      }
+      latestDemographicsRef.current = result;
+
+      onDetection({
+        userType: currentUserTypeRef.current,
+        demographics: result,
+      });
     }
     isAnalyzing.current = false;
   };
