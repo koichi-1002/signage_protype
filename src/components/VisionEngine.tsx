@@ -313,32 +313,53 @@ useEffect(() => {
     isAnalyzing.current = false;
   };
 
-  // カメラ（ウェブカメラ）の初期化
+  // // カメラ（ウェブカメラ）の初期化
+  // useEffect(() => {
+  //   if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
+  //     navigator.mediaDevices.getUserMedia({ 
+  //       video: true 
+  //     })
+  //       .then(stream => {
+  //         if (videoRef.current) {
+  //           videoRef.current.srcObject = stream;
+  //           setCameraError(null);
+  //         }
+  //       })
+  //       .catch(err => {
+  //         console.error("Camera error:", err);
+  //         // 各種エラーへの対応
+  //         if (err.name === 'NotFoundError' || err.name === 'DevicesNotFoundError') {
+  //           setCameraError("カメラデバイスが見つかりません。ウェブカメラを接続してください。");
+  //         } else if (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError') {
+  //           setCameraError("カメラの使用許可がありません。設定で許可してください。");
+  //         } else {
+  //           setCameraError("カメラへのアクセスに失敗しました: " + err.message);
+  //         }
+  //       });
+  //   } else {
+  //     setCameraError("お使いのブラウザはカメラアクセスをサポートしていません。");
+  //   }
+  // }, []);
+  // ローカル動画ファイルの初期化
   useEffect(() => {
-    if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
-      navigator.mediaDevices.getUserMedia({ 
-        video: true 
+    if (!videoRef.current) return;
+
+    const video = videoRef.current;
+
+    // public/videos/test.mp4 を読み込む
+    video.src = "/videos/test.mp4";
+    video.loop = true;
+    video.muted = true;
+    video.playsInline = true;
+
+    video.play()
+      .then(() => {
+        setCameraError(null);
       })
-        .then(stream => {
-          if (videoRef.current) {
-            videoRef.current.srcObject = stream;
-            setCameraError(null);
-          }
-        })
-        .catch(err => {
-          console.error("Camera error:", err);
-          // 各種エラーへの対応
-          if (err.name === 'NotFoundError' || err.name === 'DevicesNotFoundError') {
-            setCameraError("カメラデバイスが見つかりません。ウェブカメラを接続してください。");
-          } else if (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError') {
-            setCameraError("カメラの使用許可がありません。設定で許可してください。");
-          } else {
-            setCameraError("カメラへのアクセスに失敗しました: " + err.message);
-          }
-        });
-    } else {
-      setCameraError("お使いのブラウザはカメラアクセスをサポートしていません。");
-    }
+      .catch(err => {
+        console.error("Video file play error:", err);
+        setCameraError("動画ファイルの再生に失敗しました。public/videos/test.mp4 が存在するか確認してください。");
+      });
   }, []);
 
   return (
