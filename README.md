@@ -98,7 +98,7 @@
 ### 1. プロジェクトディレクトリへ移動
 
 ```powershell
-cd C:\Users\ok230194\Downloads\signage_protype
+cd signage_protype
 ```
 
 ### 2. Node.js / npm の確認
